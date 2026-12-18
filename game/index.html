@@ -1,0 +1,1001 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AETHERFALL — Duel of the Five Sigils</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07060f; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Aetherfall, a turn-based elemental card duel against the Warden. Click cards to play them, click your creatures then a target to attack, Space ends your turn."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ============================================================================
+   AETHERFALL — Duel of the Five Sigils
+   An original turn-based card duel. You are the last Sigilbearer; across the
+   obsidian table sits Seraphine, Warden of Embers. Summon creatures of the
+   five sigils — Ember, Tide, Grove, Storm and Void — bend the elemental
+   wheel (Ember burns Grove, Grove drinks Storm, Storm splits Tide, Tide
+   quenches Ember; Void strikes all alike), cast spells, and bring the
+   Warden's 32 life to zero before she does the same to you.
+
+   Controls: mouse (click a card, then a slot or target; hover to inspect),
+   keys 1-5 play a hand card, Tab/arrows cycle your creatures, Enter arms
+   the chosen creature, Space ends the turn, Esc cancels, M mutes, R restarts.
+   Everything is drawn on one canvas; all sound is synthesized with WebAudio.
+   No network, no assets, no libraries.
+   ========================================================================== */
+
+const W = 1280, H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+let viewScale = 1, viewOX = 0, viewOY = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  viewScale = Math.min(innerWidth / W, innerHeight / H);
+  viewOX = (innerWidth - W * viewScale) / 2;
+  viewOY = (innerHeight - H * viewScale) / 2;
+}
+addEventListener('resize', resize); resize();
+
+/* ---------------- seeded RNG (deterministic decks & screenshot scenes) ---- */
+const params = new URLSearchParams(location.search);
+let rngState = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rng() { rngState |= 0; rngState = (rngState + 0x6D2B79F5) | 0; let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+/* ---------------- the five sigils ---------------------------------------- */
+const SIGILS = {
+  ember: { name: 'Ember', color: '#ff7a3c', deep: '#7a2408', glow: '#ffb347', glyph: '▲', beats: 'grove' },
+  tide:  { name: 'Tide',  color: '#3cc8ff', deep: '#0a3d66', glow: '#9fe8ff', glyph: '≈', beats: 'ember' },
+  grove: { name: 'Grove', color: '#5ee08a', deep: '#14532d', glow: '#b8ffc9', glyph: '♣', beats: 'storm' },
+  storm: { name: 'Storm', color: '#c792ff', deep: '#3b1470', glow: '#e6ccff', glyph: 'ϟ', beats: 'tide' },
+  void:  { name: 'Void',  color: '#ff5e8a', deep: '#5c1030', glow: '#ffb3c9', glyph: '◆', beats: null },
+};
+const SIGIL_KEYS = Object.keys(SIGILS);
+/** Elemental wheel: +2 damage when the attacker's sigil beats the defender's. */
+function sigilBonus(atkSigil, defSigil) {
+  if (!defSigil) return 0;
+  if (SIGILS[atkSigil].beats === defSigil) return 2;
+  if (atkSigil === 'void' && defSigil !== 'void') return 1;
+  return 0;
+}
+
+/* ---------------- card pool (all original) ------------------------------- */
+/* kind: 'creature' (atk/hp, keyword Rush = attacks at once, Guard = must be
+   attacked first) or 'spell' (effect resolved on play). */
+const POOL = [
+  { id: 'imp',      name: 'Ember Imp',      sigil: 'ember', cost: 1, kind: 'creature', atk: 2, hp: 1, kw: 'Rush',  text: 'Rush. It arrives already burning.' },
+  { id: 'sprite',   name: 'Tide Sprite',    sigil: 'tide',  cost: 1, kind: 'creature', atk: 1, hp: 3, kw: '',      text: 'A giggle in the shallows.' },
+  { id: 'cub',      name: 'Grove Cub',      sigil: 'grove', cost: 2, kind: 'creature', atk: 2, hp: 3, kw: 'Guard', text: 'Guard. Small paws, old roots.' },
+  { id: 'kite',     name: 'Storm Kite',     sigil: 'storm', cost: 2, kind: 'creature', atk: 3, hp: 2, kw: 'Rush',  text: 'Rush. It hunts between heartbeats.' },
+  { id: 'golem',    name: 'Cinder Golem',   sigil: 'ember', cost: 3, kind: 'creature', atk: 3, hp: 5, kw: 'Guard', text: 'Guard. A kiln that learned to walk.' },
+  { id: 'serpent',  name: 'Mist Serpent',   sigil: 'tide',  cost: 3, kind: 'creature', atk: 4, hp: 3, kw: '',      text: 'You only see it once.' },
+  { id: 'revenant', name: 'Void Revenant',  sigil: 'void',  cost: 5, kind: 'creature', atk: 6, hp: 5, kw: '',      text: 'It remembers being forgotten.' },
+  { id: 'stag',     name: 'Thorn Stag',     sigil: 'grove', cost: 4, kind: 'creature', atk: 4, hp: 6, kw: 'Guard', text: 'Guard. The forest keeps its gate.' },
+  { id: 'djinn',    name: 'Tempest Djinn',  sigil: 'storm', cost: 4, kind: 'creature', atk: 5, hp: 4, kw: 'Rush',  text: 'Rush. A wish with teeth.' },
+  { id: 'phoenix',  name: 'Dawn Phoenix',   sigil: 'ember', cost: 5, kind: 'creature', atk: 5, hp: 6, kw: 'Rush',  text: 'Rush. Every ending is a door.' },
+  { id: 'titan',    name: 'Magma Titan',    sigil: 'ember', cost: 6, kind: 'creature', atk: 7, hp: 8, kw: '',      text: 'Mountains move aside for it.' },
+  { id: 'leviathan',name: 'Deep Leviathan', sigil: 'tide',  cost: 6, kind: 'creature', atk: 6, hp: 9, kw: 'Guard', text: 'Guard. The tide has a landlord.' },
+  { id: 'bolt',     name: 'Ember Bolt',     sigil: 'ember', cost: 2, kind: 'spell', text: 'Deal 3 damage to the Warden.', fx: 'bolt' },
+  { id: 'mend',     name: 'Tidal Mend',     sigil: 'tide',  cost: 2, kind: 'spell', text: 'Restore 6 life to you.', fx: 'mend' },
+  { id: 'surge',    name: 'Storm Surge',    sigil: 'storm', cost: 3, kind: 'spell', text: 'Deal 2 damage to every enemy creature.', fx: 'surge' },
+  { id: 'blessing', name: 'Grove Blessing', sigil: 'grove', cost: 2, kind: 'spell', text: 'Your creatures gain +1/+2.', fx: 'blessing' },
+  { id: 'drain',    name: 'Void Drain',     sigil: 'void',  cost: 3, kind: 'spell', text: 'Deal 3 to the Warden, restore 3 life.', fx: 'drain' },
+  { id: 'draw',     name: 'Aether Insight', sigil: 'void',  cost: 1, kind: 'spell', text: 'Draw 2 cards.', fx: 'draw' },
+];
+const byId = {}; for (const c of POOL) byId[c.id] = c;
+function buildDeck() {
+  const ids = ['imp','imp','sprite','sprite','cub','cub','kite','kite','golem','serpent','serpent','stag','djinn','phoenix','revenant','titan','leviathan','bolt','bolt','mend','surge','blessing','drain','draw'];
+  return shuffle(ids.map(id => ({ ...byId[id], uid: Math.floor(rng() * 1e9) })));
+}
+
+/* ---------------- game state --------------------------------------------- */
+const MAX_HP = 30, HAND_MAX = 7, BOARD_MAX = 3, ENERGY_CAP = 7;
+let screen = 'title';            // title | play | win | loss
+let P, E;                        // player / enemy sides
+let round = 1, turn = 'player', busy = false, over = false;
+let selHand = -1, selBoard = -1, hover = null, kbFocus = 0;
+let logLines = [], floaters = [], particles = [], banner = null, shake = 0;
+let stats = { dealt: 0, taken: 0, played: 0, slain: 0 };
+let muted = false, startedAt = 0;
+
+function newSide(isPlayer) {
+  return { isPlayer, hp: isPlayer ? MAX_HP : 32, maxHp: isPlayer ? MAX_HP : 32, energy: 0, maxEnergy: 0, deck: buildDeck(), hand: [], board: [], discard: 0, fatigue: 0 };
+}
+function log(msg) { logLines.unshift(msg); if (logLines.length > 7) logLines.pop(); announce(msg); }
+function announce(msg) { statusEl.textContent = msg; }
+function sayBanner(text, sub, color) { banner = { text, sub: sub || '', color: color || '#ffd98a', t: 0 }; }
+
+function startGame() {
+  rngState = (parseInt(params.get('seed') || String(Date.now() % 100000), 10) >>> 0) || 7;
+  P = newSide(true); E = newSide(false);
+  round = 1; turn = 'player'; busy = false; over = false;
+  selHand = -1; selBoard = -1; logLines = []; floaters = []; particles = [];
+  stats = { dealt: 0, taken: 0, played: 0, slain: 0 };
+  startedAt = performance.now();
+  for (let i = 0; i < 4; i++) { drawCard(P, true); drawCard(E, true); }
+  screen = 'play';
+  beginTurn(P);
+  sayBanner('YOUR TURN', 'Round 1 — play cards, then strike', '#ffd98a');
+  log('The duel begins. You draw first blood or she will.');
+  sfx('start');
+}
+function drawCard(side, silent) {
+  if (side.deck.length === 0) {
+    side.fatigue++; side.hp -= side.fatigue;
+    if (!silent) { log((side.isPlayer ? 'Your' : "Seraphine's") + ' deck is empty — fatigue ' + side.fatigue + '!'); floater(side.isPlayer ? 640 : 640, side.isPlayer ? 470 : 120, '-' + side.fatigue, '#ff5e5e'); }
+    checkEnd(); return null;
+  }
+  const card = side.deck.pop();
+  if (side.hand.length >= HAND_MAX) { side.discard++; if (!silent) log('Hand full — a card burns away.'); return card; }
+  side.hand.push(card);
+  return card;
+}
+function beginTurn(side) {
+  side.maxEnergy = Math.min(ENERGY_CAP, round);
+  side.energy = side.maxEnergy;
+  for (const c of side.board) c.ready = true;
+  drawCard(side);
+}
+
+/* ---------------- effects: particles, floaters, sound -------------------- */
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < (n || 22); i++) {
+    const a = rng() * Math.PI * 2, s = (0.3 + rng() * 0.7) * (speed || 190);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: 0, max: 0.55 + rng() * 0.6, color, r: 1.6 + rng() * 3.2 });
+  }
+}
+function floater(x, y, text, color, big) { floaters.push({ x, y, text, color: color || '#fff', t: 0, big: !!big }); }
+
+let audio = null;
+function ensureAudio() {
+  if (audio || muted) return;
+  try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
+}
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (!audio || muted) return;
+  const t0 = audio.currentTime + (delay || 0);
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+  g.gain.setValueAtTime(vol || 0.12, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audio.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function noiseHit(dur, vol, delay) {
+  if (!audio || muted) return;
+  const t0 = audio.currentTime + (delay || 0);
+  const len = Math.floor(audio.sampleRate * dur);
+  const buf = audio.createBuffer(1, len, audio.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = audio.createBufferSource(); src.buffer = buf;
+  const f = audio.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+  const g = audio.createGain(); g.gain.value = vol || 0.16;
+  src.connect(f).connect(g).connect(audio.destination); src.start(t0);
+}
+function sfx(kind) {
+  ensureAudio(); if (!audio || muted) return;
+  if (audio.state === 'suspended') audio.resume();
+  if (kind === 'draw') tone(520, 0.09, 'triangle', 0.06, 760);
+  else if (kind === 'play') { tone(330, 0.16, 'triangle', 0.12, 660); tone(990, 0.2, 'sine', 0.06, null, 0.05); }
+  else if (kind === 'spell') { tone(880, 0.3, 'sine', 0.1, 1760); tone(1320, 0.34, 'sine', 0.06, 2200, 0.08); }
+  else if (kind === 'hit') { noiseHit(0.18, 0.2); tone(140, 0.22, 'sawtooth', 0.1, 60); }
+  else if (kind === 'die') { noiseHit(0.35, 0.18); tone(300, 0.4, 'sawtooth', 0.08, 50); }
+  else if (kind === 'heal') { tone(523, 0.25, 'sine', 0.09); tone(784, 0.35, 'sine', 0.09, null, 0.12); }
+  else if (kind === 'select') tone(700, 0.06, 'triangle', 0.05, 900);
+  else if (kind === 'error') tone(160, 0.16, 'square', 0.05, 120);
+  else if (kind === 'turn') { tone(440, 0.14, 'triangle', 0.09); tone(660, 0.2, 'triangle', 0.09, null, 0.1); }
+  else if (kind === 'start') { [392, 523, 659, 784].forEach((f, i) => tone(f, 0.32, 'triangle', 0.1, null, i * 0.11)); }
+  else if (kind === 'win') { [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, 0.5, 'triangle', 0.12, null, i * 0.14)); }
+  else if (kind === 'loss') { [392, 330, 262, 196].forEach((f, i) => tone(f, 0.55, 'sine', 0.12, null, i * 0.18)); }
+}
+
+/* ---------------- combat rules ------------------------------------------- */
+function boardPos(side, i) { // centre of board slot i
+  const xs = [468, 640, 812];
+  return { x: xs[i], y: side.isPlayer ? 372 : 232 };
+}
+function handPos(i, n) {
+  const spacing = Math.min(158, 760 / Math.max(1, n));
+  const x0 = 640 - spacing * (n - 1) / 2;
+  return { x: x0 + i * spacing, y: 608 };
+}
+function damageHero(target, amount, sourceName) {
+  target.hp -= amount;
+  if (target.isPlayer) stats.taken += amount; else stats.dealt += amount;
+  const y = target.isPlayer ? 486 : 96;
+  floater(640, y, '-' + amount, '#ff6b6b', amount >= 5);
+  burst(640, y + 8, '#ff8a5e', 18, 210);
+  shake = Math.min(10, 3 + amount);
+  sfx('hit');
+  log(sourceName + ' hits ' + (target.isPlayer ? 'you' : 'Seraphine') + ' for ' + amount + '.');
+  checkEnd();
+}
+function damageCreature(side, creature, amount, sourceName) {
+  creature.hp -= amount;
+  const i = side.board.indexOf(creature);
+  const p = boardPos(side, Math.max(0, i));
+  floater(p.x, p.y - 52, '-' + amount, '#ffd166', amount >= 5);
+  burst(p.x, p.y, SIGILS[creature.sigil].color, 16, 180);
+  sfx('hit');
+  if (creature.hp <= 0) {
+    side.board.splice(i, 1); side.discard++;
+    if (!side.isPlayer) stats.slain++;
+    burst(p.x, p.y, '#ffffff', 30, 260); sfx('die');
+    log(creature.name + ' is destroyed' + (sourceName ? ' by ' + sourceName : '') + '.');
+  }
+}
+function checkEnd() {
+  if (over || screen !== 'play') return;
+  if (E.hp <= 0) { over = true; screen = 'win'; sayBanner('VICTORY', 'The Warden kneels. The sigils are yours.', '#ffe9a8'); sfx('win'); burst(640, 300, '#ffd98a', 90, 340); }
+  else if (P.hp <= 0) { over = true; screen = 'loss'; sayBanner('DEFEAT', 'The table goes dark... this time.', '#ff8a8a'); sfx('loss'); }
+}
+function playCard(side, handIndex) {
+  const card = side.hand[handIndex];
+  if (!card || card.cost > side.energy) return false;
+  if (card.kind === 'creature' && side.board.length >= BOARD_MAX) return false;
+  side.energy -= card.cost;
+  side.hand.splice(handIndex, 1);
+  if (side.isPlayer) stats.played++;
+  const who = side.isPlayer ? 'You play' : 'Seraphine plays';
+  if (card.kind === 'creature') {
+    const c = { ...card, maxHp: card.hp, ready: card.kw === 'Rush', justPlayed: true };
+    side.board.push(c);
+    const p = boardPos(side, side.board.length - 1);
+    burst(p.x, p.y, SIGILS[card.sigil].glow, 26, 170);
+    log(who + ' ' + card.name + ' (' + card.atk + '/' + card.hp + (card.kw ? ', ' + card.kw : '') + ').');
+    sfx('play');
+  } else {
+    side.discard++;
+    log(who + ' ' + card.name + '.');
+    sfx('spell');
+    resolveSpell(side, card);
+  }
+  checkEnd();
+  return true;
+}
+function resolveSpell(side, card) {
+  const foe = side.isPlayer ? E : P;
+  if (card.fx === 'bolt') damageHero(foe, 3 + sigilBonus(card.sigil, null), card.name);
+  else if (card.fx === 'drain') { damageHero(foe, 3, card.name); healHero(side, 3); }
+  else if (card.fx === 'mend') healHero(side, 6);
+  else if (card.fx === 'draw') { drawCard(side); drawCard(side); sfx('draw'); log((side.isPlayer ? 'You draw' : 'Seraphine draws') + ' 2 cards.'); }
+  else if (card.fx === 'surge') {
+    for (const c of [...foe.board]) damageCreature(foe, c, 2 + sigilBonus(card.sigil, c.sigil), card.name);
+    if (foe.board.length === 0 && foe === E) log('Storm Surge crackles over an empty board.');
+  } else if (card.fx === 'blessing') {
+    if (side.board.length === 0) { healHero(side, 3); }
+    for (const c of side.board) { c.atk += 1; c.hp += 2; c.maxHp += 2; const p = boardPos(side, side.board.indexOf(c)); burst(p.x, p.y, '#5ee08a', 14, 130); floater(p.x, p.y - 52, '+1/+2', '#8affb0'); }
+    sfx('heal');
+  }
+}
+function healHero(side, amount) {
+  const before = side.hp;
+  side.hp = Math.min(side.maxHp, side.hp + amount);
+  const gained = side.hp - before;
+  floater(640, side.isPlayer ? 486 : 96, '+' + gained, '#8affb0');
+  burst(640, side.isPlayer ? 494 : 104, '#5ee08a', 16, 140);
+  sfx('heal');
+  log((side.isPlayer ? 'You restore' : 'Seraphine restores') + ' ' + gained + ' life.');
+}
+/** Attacker (on `side`) strikes a target: {hero:true} or {creature}. Guards must be answered first. */
+function attack(side, attacker, target) {
+  const foe = side.isPlayer ? E : P;
+  attacker.ready = false;
+  const from = boardPos(side, side.board.indexOf(attacker));
+  if (target.hero) {
+    burst(from.x, from.y, SIGILS[attacker.sigil].color, 10, 150);
+    damageHero(foe, attacker.atk, attacker.name);
+  } else {
+    const def = target.creature;
+    const bonus = sigilBonus(attacker.sigil, def.sigil);
+    if (bonus > 0) log(SIGILS[attacker.sigil].name + ' overcomes ' + SIGILS[def.sigil].name + ' (+' + bonus + ')!');
+    const dmg = attacker.atk + bonus;
+    const retaliation = def.atk + sigilBonus(def.sigil, attacker.sigil);
+    log(attacker.name + ' attacks ' + def.name + '.');
+    damageCreature(foe, def, dmg, attacker.name);
+    if (side.board.includes(attacker)) damageCreature(side, attacker, retaliation, def.name);
+  }
+  checkEnd();
+}
+function legalTargets(foe) {
+  const guards = foe.board.filter(c => c.kw === 'Guard');
+  if (guards.length) return guards.map(c => ({ creature: c }));
+  return [{ hero: true }, ...foe.board.map(c => ({ creature: c }))];
+}
+
+/* ---------------- the Warden's mind (AI) --------------------------------- */
+function endPlayerTurn() {
+  if (screen !== 'play' || turn !== 'player' || busy || over) return;
+  selHand = -1; selBoard = -1;
+  turn = 'enemy'; busy = true;
+  sayBanner("WARDEN'S TURN", 'Seraphine studies the wheel...', '#c792ff');
+  sfx('turn');
+  setTimeout(enemyTurn, 850);
+}
+function enemyTurn() {
+  if (over) { busy = false; return; }
+  beginTurn(E);
+  log('Seraphine draws. (' + E.energy + ' energy)');
+  // Plan her plays on a shadow tally (energy + board slots), then replay the
+  // chosen cards for real, one beat apart, so every summon is readable.
+  const snap = { energy: E.energy, hand: [...E.hand], board: [...E.board] };
+  const planned = [];
+  let guard = 0;
+  while (guard++ < 8) {
+    let best = -1, bestScore = -1;
+    for (let i = 0; i < E.hand.length; i++) {
+      const c = E.hand[i];
+      if (c.cost > E.energy) continue;
+      if (c.kind === 'creature' && E.board.length >= BOARD_MAX) continue;
+      let sc = c.cost * 2 + rng();
+      if (c.kind === 'creature') sc += c.atk + c.hp * 0.6 + (c.kw === 'Guard' ? 1.5 : 0) + (c.kw === 'Rush' ? 1 : 0);
+      if (c.fx === 'bolt' || c.fx === 'drain') sc += P.hp <= 9 ? 10 : 4.5;
+      if (c.fx === 'mend') sc += E.hp <= 12 ? 8 : -3;
+      if (c.fx === 'surge') sc += P.board.length >= 2 ? 7 : -2;
+      if (c.fx === 'blessing') sc += E.board.length >= 2 ? 5 : -2;
+      if (sc > bestScore) { bestScore = sc; best = i; }
+    }
+    if (best < 0 || bestScore < 0) break;
+    planned.push(E.hand[best]);
+    E.energy -= E.hand[best].cost;
+    if (E.hand[best].kind === 'creature') E.board.push({ shadow: true });
+    E.hand.splice(best, 1);
+  }
+  E.energy = snap.energy; E.hand = snap.hand; E.board = snap.board;
+  const steps = planned.map(card => () => {
+    const i = E.hand.indexOf(card);
+    if (i >= 0) playCard(E, i);
+  });
+  // Attacks are decided live, so Guard, trades and lethal see the real board.
+  steps.push(() => {
+    for (const c of [...E.board]) {
+      if (over || !c.ready || c.shadow) continue;
+      const targets = legalTargets(P);
+      const lethal = targets.find(t => t.hero && c.atk >= P.hp);
+      // She races: only trades into a Guard or a creature big enough to matter.
+      const goodTrade = targets.find(t => t.creature && (t.creature.kw === 'Guard' || t.creature.atk >= 4) && c.atk + sigilBonus(c.sigil, t.creature.sigil) >= t.creature.hp && t.creature.atk < c.hp);
+      const hero = targets.find(t => t.hero);
+      const chosen = lethal || goodTrade || hero || targets[0];
+      // She will not throw a creature away on a hopeless Guard — usually.
+      if (!hero && chosen.creature && chosen.creature.atk >= c.hp && c.atk + sigilBonus(c.sigil, chosen.creature.sigil) < chosen.creature.hp && rng() < 0.6) continue;
+      attack(E, c, chosen);
+      if (over) break;
+    }
+  });
+  runEnemySteps(steps);
+}
+function runEnemySteps(steps) {
+  let i = 0;
+  const next = () => {
+    if (over) { busy = false; return; }
+    if (i >= steps.length) {
+      round++;
+      turn = 'player'; busy = false;
+      beginTurn(P);
+      sayBanner('YOUR TURN', 'Round ' + round + ' — ' + P.maxEnergy + ' energy', '#ffd98a');
+      sfx('turn');
+      log('Round ' + round + '. Your move, Sigilbearer.');
+      return;
+    }
+    steps[i++]();
+    setTimeout(next, 780);
+  };
+  setTimeout(next, 500);
+}
+
+/* ---------------- drawing helpers ---------------------------------------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight, font) {
+  ctx.fillStyle = color; ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  ctx.font = (weight || 700) + ' ' + size + 'px ' + (font || 'Georgia, "Times New Roman", serif');
+  ctx.fillText(str, x, y);
+}
+function wrap(str, x, y, maxW, lh, size, color, align) {
+  ctx.font = '600 ' + size + 'px Georgia, serif'; ctx.fillStyle = color; ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  const words = str.split(' '); let line = '', yy = y;
+  for (const w of words) {
+    if (ctx.measureText(line + ' ' + w).width > maxW && line) { ctx.fillText(line, x, yy); yy += lh; line = w; }
+    else line = line ? line + ' ' + w : w;
+  }
+  if (line) ctx.fillText(line, x, yy);
+  return yy;
+}
+/* deterministic starfield / embers so every frame (and screenshot) is stable */
+const STARS = [];
+{ let s = 1234567; const r = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };
+  for (let i = 0; i < 150; i++) STARS.push({ x: r() * W, y: r() * H, r: 0.6 + r() * 1.8, p: r() * 6.28 }); }
+
+function drawBackground(t, withTable) {
+  const g = ctx.createRadialGradient(640, 330, 80, 640, 360, 820);
+  g.addColorStop(0, '#2a1b4d'); g.addColorStop(0.45, '#171233'); g.addColorStop(1, '#07060f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of STARS) {
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(t * 0.7 + s.p));
+    ctx.fillStyle = '#cfd8ff'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // the great sigil wheel behind the table, slowly turning
+  ctx.save(); ctx.translate(640, 302); ctx.rotate(t * 0.02);
+  ctx.strokeStyle = 'rgba(255,217,138,0.16)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 0, 248, 0, 6.29); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 214, 0, 6.29); ctx.stroke();
+  SIGIL_KEYS.forEach((k, i) => {
+    const a = i / 5 * Math.PI * 2 - Math.PI / 2;
+    const x = Math.cos(a) * 231, y = Math.sin(a) * 231;
+    ctx.fillStyle = SIGILS[k].color; ctx.globalAlpha = 0.5;
+    ctx.font = '700 30px Georgia, serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(SIGILS[k].glyph, x, y);
+    ctx.globalAlpha = 1;
+  });
+  ctx.restore();
+  if (withTable === false) return;
+  // obsidian table
+  const tg = ctx.createLinearGradient(0, 130, 0, 500);
+  tg.addColorStop(0, 'rgba(46,32,86,0.92)'); tg.addColorStop(0.5, 'rgba(30,22,64,0.95)'); tg.addColorStop(1, 'rgba(20,14,46,0.92)');
+  rr(300, 138, 680, 344, 26); ctx.fillStyle = tg; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,0.55)'; ctx.lineWidth = 2; ctx.stroke();
+  rr(312, 150, 656, 320, 20); ctx.strokeStyle = 'rgba(255,217,138,0.18)'; ctx.lineWidth = 1; ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,217,138,0.28)';
+  ctx.beginPath(); ctx.moveTo(330, 302); ctx.lineTo(950, 302); ctx.stroke();
+  text('✦', 640, 302, 20, 'rgba(255,217,138,0.7)');
+}
+function drawSigilArt(card, x, y, w, h, t) {
+  const s = SIGILS[card.sigil];
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, s.deep); g.addColorStop(1, '#0d0a24');
+  rr(x, y, w, h, 8); ctx.fillStyle = g; ctx.fill();
+  ctx.save(); rr(x, y, w, h, 8); ctx.clip();
+  // rays
+  ctx.translate(x + w / 2, y + h / 2);
+  for (let i = 0; i < 12; i++) {
+    ctx.rotate(Math.PI / 6);
+    ctx.fillStyle = 'rgba(255,255,255,0.05)';
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(w, -w * 0.09); ctx.lineTo(w, w * 0.09); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  ctx.save(); rr(x, y, w, h, 8); ctx.clip();
+  const cx = x + w / 2, cy = y + h / 2, R = Math.min(w, h) * 0.34;
+  const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, R * 1.9);
+  glow.addColorStop(0, s.glow); glow.addColorStop(0.45, s.color); glow.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalAlpha = 0.85; ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(cx, cy, R * 1.9, 0, 6.29); ctx.fill(); ctx.globalAlpha = 1;
+  ctx.fillStyle = '#fff7e6'; ctx.font = '700 ' + Math.round(R * 1.25) + 'px Georgia, serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = s.color; ctx.shadowBlur = 16;
+  ctx.fillText(s.glyph, cx, cy + 2);
+  ctx.shadowBlur = 0;
+  // horizon silhouette
+  ctx.fillStyle = 'rgba(5,3,18,0.55)';
+  ctx.beginPath(); ctx.moveTo(x, y + h);
+  for (let i = 0; i <= 6; i++) ctx.lineTo(x + w * i / 6, y + h - 6 - ((i * 37 + card.name.length * 13) % 17));
+  ctx.lineTo(x + w, y + h); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  rr(x, y, w, h, 8); ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.stroke();
+}
+/** A full hand card. (x,y) is its centre. opts: scale, lift, selected, playable, dim */
+function drawHandCard(card, x, y, opts) {
+  const o = opts || {}, sc = o.scale || 1;
+  const w = 146 * sc, h = 202 * sc, x0 = x - w / 2, y0 = y - h / 2 - (o.lift || 0);
+  const s = SIGILS[card.sigil];
+  ctx.save();
+  if (o.selected || o.playable) { ctx.shadowColor = o.selected ? '#ffd98a' : s.color; ctx.shadowBlur = o.selected ? 26 : 14; }
+  const g = ctx.createLinearGradient(x0, y0, x0, y0 + h);
+  g.addColorStop(0, '#241a4a'); g.addColorStop(0.55, '#171233'); g.addColorStop(1, '#0d0a24');
+  rr(x0, y0, w, h, 13 * sc); ctx.fillStyle = g; ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = o.selected ? '#ffd98a' : s.color; ctx.lineWidth = (o.selected ? 3.4 : 2.2) * sc; ctx.stroke();
+  rr(x0 + 5 * sc, y0 + 5 * sc, w - 10 * sc, h - 10 * sc, 10 * sc);
+  ctx.strokeStyle = 'rgba(255,217,138,0.35)'; ctx.lineWidth = 1; ctx.stroke();
+  // cost gem
+  ctx.beginPath(); ctx.arc(x0 + 19 * sc, y0 + 19 * sc, 15 * sc, 0, 6.29);
+  const cg = ctx.createRadialGradient(x0 + 14 * sc, y0 + 13 * sc, 2, x0 + 19 * sc, y0 + 19 * sc, 16 * sc);
+  cg.addColorStop(0, '#bfe9ff'); cg.addColorStop(0.6, '#2e9be6'); cg.addColorStop(1, '#0d4d80');
+  ctx.fillStyle = cg; ctx.fill(); ctx.strokeStyle = '#dff4ff'; ctx.lineWidth = 1.4 * sc; ctx.stroke();
+  text(String(card.cost), x0 + 19 * sc, y0 + 20 * sc, 19 * sc, '#ffffff');
+  // sigil pip + name
+  text(s.glyph, x0 + w - 17 * sc, y0 + 19 * sc, 19 * sc, s.color);
+  text(card.name, x + 6 * sc, y0 + 19 * sc, (card.name.length > 13 ? 13.5 : 15.5) * sc, '#fff3d6');
+  drawSigilArt(card, x0 + 10 * sc, y0 + 38 * sc, w - 20 * sc, 74 * sc);
+  text(s.name.toUpperCase() + (card.kind === 'spell' ? ' · SPELL' : card.kw ? ' · ' + card.kw.toUpperCase() : ' · CREATURE'),
+       x, y0 + 124 * sc, 10.5 * sc, s.glow, 'center', 700, 'Verdana, sans-serif');
+  wrap(card.text, x, y0 + 140 * sc, w - 22 * sc, 15 * sc, 12 * sc, '#d9d2f5');
+  if (card.kind === 'creature') {
+    // attack sword badge / health heart badge
+    badge(x0 + 21 * sc, y0 + h - 21 * sc, 16 * sc, '#e8b13c', '⚔', card.atk, sc);
+    badge(x0 + w - 21 * sc, y0 + h - 21 * sc, 16 * sc, '#e64560', '♥', card.hp, sc);
+  } else {
+    text('✦ ✦ ✦', x, y0 + h - 20 * sc, 14 * sc, s.color);
+  }
+  if (o.dim) { rr(x0, y0, w, h, 13 * sc); ctx.fillStyle = 'rgba(5,4,16,0.55)'; ctx.fill(); }
+  if (o.keyHint) {
+    ctx.beginPath(); ctx.arc(x, y0 + h - 16 * sc, 11 * sc, 0, 6.29);
+    ctx.fillStyle = 'rgba(10,8,28,0.9)'; ctx.fill(); ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 1.2; ctx.stroke();
+    text(o.keyHint, x, y0 + h - 15 * sc, 12 * sc, '#ffd98a', 'center', 700, 'Verdana, sans-serif');
+  }
+  ctx.restore();
+  return { x0, y0, w, h };
+}
+function badge(cx, cy, r, color, icon, value, sc) {
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.29);
+  const g = ctx.createRadialGradient(cx - r * 0.4, cy - r * 0.4, 2, cx, cy, r);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.25, color); g.addColorStop(1, '#40160a');
+  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = '#fff3d6'; ctx.lineWidth = 1.6 * (sc || 1); ctx.stroke();
+  text(String(value), cx, cy + 1, r * 1.05, '#ffffff');
+}
+/** A creature standing on the board. */
+function drawBoardCreature(c, side, i, t) {
+  const p = boardPos(side, i);
+  const w = 128, h = 142, x0 = p.x - w / 2, y0 = p.y - h / 2;
+  const s = SIGILS[c.sigil];
+  const isSel = side.isPlayer && selBoard === i;
+  const canAct = side.isPlayer && turn === 'player' && !busy && c.ready;
+  ctx.save();
+  if (isSel || canAct) { ctx.shadowColor = isSel ? '#ffd98a' : s.color; ctx.shadowBlur = isSel ? 28 : 15; }
+  const g = ctx.createLinearGradient(x0, y0, x0, y0 + h);
+  g.addColorStop(0, '#2b1e57'); g.addColorStop(1, '#100b2c');
+  rr(x0, y0, w, h, 12); ctx.fillStyle = g; ctx.fill(); ctx.shadowBlur = 0;
+  ctx.strokeStyle = isSel ? '#ffd98a' : s.color; ctx.lineWidth = isSel ? 3.4 : 2.2; ctx.stroke();
+  text(c.name, p.x, y0 + 15, c.name.length > 13 ? 12.5 : 14, '#fff3d6');
+  drawSigilArt(c, x0 + 9, y0 + 27, w - 18, 62, t);
+  text(s.name.toUpperCase() + (c.kw ? ' · ' + c.kw.toUpperCase() : ''), p.x, y0 + 100, 10, s.glow, 'center', 700, 'Verdana, sans-serif');
+  badge(x0 + 20, y0 + h - 20, 15, '#e8b13c', '⚔', c.atk, 1);
+  badge(x0 + w - 20, y0 + h - 20, 15, c.hp < c.maxHp ? '#ff2e4d' : '#e64560', '♥', c.hp, 1);
+  if (side.isPlayer && !c.ready && turn === 'player') {
+    rr(x0, y0, w, h, 12); ctx.fillStyle = 'rgba(5,4,16,0.42)'; ctx.fill();
+    text(c.justPlayed ? 'summoning…' : 'spent', p.x, p.y + 4, 13, '#cfc8ee', 'center', 700, 'Verdana, sans-serif');
+  }
+  if (canAct && !isSel) text('click to attack', p.x, y0 + h + 13, 11, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  ctx.restore();
+}
+function drawEmptySlot(side, i) {
+  const p = boardPos(side, i);
+  rr(p.x - 64, p.y - 71, 128, 142, 12);
+  ctx.fillStyle = 'rgba(255,255,255,0.03)'; ctx.fill();
+  ctx.setLineDash([6, 6]); ctx.strokeStyle = 'rgba(255,217,138,0.30)'; ctx.lineWidth = 1.6; ctx.stroke(); ctx.setLineDash([]);
+  text('✦', p.x, p.y, 22, 'rgba(255,217,138,0.35)');
+}
+function drawCardBack(x, y, w, h, angle) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(angle || 0);
+  const g = ctx.createLinearGradient(-w / 2, -h / 2, w / 2, h / 2);
+  g.addColorStop(0, '#3b1470'); g.addColorStop(0.5, '#241a4a'); g.addColorStop(1, '#120c30');
+  rr(-w / 2, -h / 2, w, h, 9); ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = '#c792ff'; ctx.lineWidth = 2; ctx.stroke();
+  rr(-w / 2 + 5, -h / 2 + 5, w - 10, h - 10, 7); ctx.strokeStyle = 'rgba(255,217,138,0.6)'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, Math.min(w, h) * 0.30, 0, 6.29); ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 1.6; ctx.stroke();
+  text('✦', 0, 1, Math.min(w, h) * 0.42, '#ffd98a');
+  ctx.restore();
+}
+
+function drawPortrait(x, y, r, isPlayer, hp, t) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x, y, r + 5, 0, 6.29);
+  ctx.strokeStyle = isPlayer ? '#ffd98a' : '#c792ff'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.29); ctx.clip();
+  const g = ctx.createLinearGradient(x, y - r, x, y + r);
+  if (isPlayer) { g.addColorStop(0, '#14532d'); g.addColorStop(0.6, '#0a3d66'); g.addColorStop(1, '#120c30'); }
+  else { g.addColorStop(0, '#7a2408'); g.addColorStop(0.55, '#5c1030'); g.addColorStop(1, '#1a0830'); }
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  // hooded figure silhouette with glowing eyes — pure shapes, no image assets
+  ctx.fillStyle = 'rgba(8,5,22,0.92)';
+  ctx.beginPath();
+  ctx.moveTo(x - r * 0.72, y + r);
+  ctx.quadraticCurveTo(x - r * 0.78, y - r * 0.25, x - r * 0.34, y - r * 0.72);
+  ctx.quadraticCurveTo(x, y - r * 1.02, x + r * 0.34, y - r * 0.72);
+  ctx.quadraticCurveTo(x + r * 0.78, y - r * 0.25, x + r * 0.72, y + r);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = isPlayer ? '#1d1440' : '#2a0f2e';
+  ctx.beginPath(); ctx.ellipse(x, y - r * 0.18, r * 0.34, r * 0.44, 0, 0, 6.29); ctx.fill();
+  const eye = isPlayer ? '#9fe8ff' : '#ffb347';
+  ctx.fillStyle = eye; ctx.shadowColor = eye; ctx.shadowBlur = 10;
+  ctx.beginPath(); ctx.ellipse(x - r * 0.15, y - r * 0.24, r * 0.07, r * 0.045, 0, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x + r * 0.15, y - r * 0.24, r * 0.07, r * 0.045, 0, 0, 6.29); ctx.fill();
+  ctx.shadowBlur = 0;
+  text(isPlayer ? '♣' : '▲', x, y + r * 0.52, r * 0.55, isPlayer ? '#5ee08a' : '#ff7a3c');
+  ctx.restore();
+  // life orb
+  badge(x + r * 0.82, y + r * 0.82, 19, hp <= 8 ? '#ff2e4d' : '#e64560', '♥', Math.max(0, hp), 1.15);
+}
+function drawEnergy(side, x, y, alignRight) {
+  for (let i = 0; i < ENERGY_CAP; i++) {
+    const cx = alignRight ? x - i * 24 : x + i * 24;
+    ctx.beginPath();
+    ctx.moveTo(cx, y - 10); ctx.lineTo(cx + 8, y); ctx.lineTo(cx, y + 10); ctx.lineTo(cx - 8, y); ctx.closePath();
+    if (i < side.energy) {
+      const g = ctx.createRadialGradient(cx - 2, y - 3, 1, cx, y, 11);
+      g.addColorStop(0, '#dff4ff'); g.addColorStop(0.55, '#3cc8ff'); g.addColorStop(1, '#0d4d80');
+      ctx.fillStyle = g; ctx.shadowColor = '#3cc8ff'; ctx.shadowBlur = 8;
+    } else if (i < side.maxEnergy) { ctx.fillStyle = 'rgba(60,200,255,0.18)'; ctx.shadowBlur = 0; }
+    else { ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.shadowBlur = 0; }
+    ctx.fill(); ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(191,233,255,0.65)'; ctx.lineWidth = 1; ctx.stroke();
+  }
+  text(side.energy + ' / ' + side.maxEnergy, alignRight ? x - ENERGY_CAP * 24 - 6 : x + ENERGY_CAP * 24 + 4, y + 1, 15, '#bfe9ff', alignRight ? 'right' : 'left', 700, 'Verdana, sans-serif');
+}
+function panel(x, y, w, h) {
+  rr(x, y, w, h, 16);
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, 'rgba(36,26,74,0.92)'); g.addColorStop(1, 'rgba(15,11,38,0.94)');
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,0.45)'; ctx.lineWidth = 1.6; ctx.stroke();
+}
+const END_BTN = { x: 1012, y: 428, w: 228, h: 58 };
+function drawTable(t) {
+  drawBackground(t);
+  /* --- opponent header --- */
+  drawPortrait(372, 76, 46, false, E.hp, t);
+  text('SERAPHINE', 436, 52, 27, '#ffe9d6', 'left');
+  text('WARDEN OF EMBERS', 437, 80, 13, '#ffb347', 'left', 700, 'Verdana, sans-serif');
+  // opponent life bar
+  rr(436, 94, 238, 15, 7); ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fill();
+  const ew = Math.max(0, E.hp) / E.maxHp * 234;
+  if (ew > 0) { const g = ctx.createLinearGradient(438, 0, 672, 0); g.addColorStop(0, '#ff5e8a'); g.addColorStop(1, '#ff7a3c'); rr(438, 96, ew, 11, 5); ctx.fillStyle = g; ctx.fill(); }
+  text(Math.max(0, E.hp) + ' / ' + E.maxHp + ' LIFE', 684, 102, 14, '#ffd9d9', 'left', 700, 'Verdana, sans-serif');
+  drawEnergy(E, 452, 128, false);
+  // opponent hand (face down) + deck
+  const en = E.hand.length;
+  for (let i = 0; i < en; i++) drawCardBack(898 + i * 34 - en * 17, 66, 52, 74, (i - (en - 1) / 2) * 0.05);
+  text(en + ' cards in hand', 898, 118, 12, '#cfc8ee', 'center', 600, 'Verdana, sans-serif');
+  drawCardBack(1152, 66, 56, 80, 0);
+  text('DECK ' + E.deck.length, 1152, 118, 13, '#ffd98a', 'center', 700, 'Verdana, sans-serif');
+  text('discard ' + E.discard, 1152, 136, 11, '#9d94c9', 'center', 600, 'Verdana, sans-serif');
+  if (selBoard >= 0 && turn === 'player' && !busy) {
+    const guards = E.board.some(c => c.kw === 'Guard');
+    if (!guards) { ctx.beginPath(); ctx.arc(372, 76, 58 + Math.sin(t * 5) * 3, 0, 6.29); ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 3; ctx.stroke(); text('click Seraphine to strike!', 372, 148, 13, '#ffb3b3', 'center', 700, 'Verdana, sans-serif'); }
+  }
+
+  /* --- boards --- */
+  for (let i = 0; i < BOARD_MAX; i++) { if (E.board[i] && !E.board[i].shadow) drawBoardCreature(E.board[i], E, i, t); else drawEmptySlot(E, i); }
+  for (let i = 0; i < BOARD_MAX; i++) { if (P.board[i]) drawBoardCreature(P.board[i], P, i, t); else drawEmptySlot(P, i); }
+  if (selBoard >= 0 && turn === 'player' && !busy) {
+    for (const tg of legalTargets(E)) if (tg.creature) {
+      const p = boardPos(E, E.board.indexOf(tg.creature));
+      ctx.beginPath(); ctx.arc(p.x, p.y, 86 + Math.sin(t * 5) * 3, 0, 6.29);
+      ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 3; ctx.stroke();
+    }
+  }
+
+  /* --- left panel: round, wheel, log --- */
+  panel(18, 18, 262, 470);
+  text('AETHERFALL', 149, 44, 24, '#ffd98a');
+  text('ROUND ' + round + ' · ' + (turn === 'player' ? 'YOUR TURN' : "WARDEN'S TURN"), 149, 72, 13.5, turn === 'player' ? '#8affb0' : '#c792ff', 'center', 700, 'Verdana, sans-serif');
+  text('THE SIGIL WHEEL  (+2 damage)', 149, 102, 11.5, '#cfc8ee', 'center', 700, 'Verdana, sans-serif');
+  const wheel = [['ember', 'grove'], ['grove', 'storm'], ['storm', 'tide'], ['tide', 'ember']];
+  wheel.forEach((pair, i) => {
+    const y = 126 + i * 24;
+    text(SIGILS[pair[0]].glyph + ' ' + SIGILS[pair[0]].name, 118, y, 14, SIGILS[pair[0]].color, 'right');
+    text('›', 149, y, 15, '#ffd98a');
+    text(SIGILS[pair[1]].name + ' ' + SIGILS[pair[1]].glyph, 180, y, 14, SIGILS[pair[1]].color, 'left');
+  });
+  text('◆ Void strikes all (+1)', 149, 230, 13, '#ff8fb0');
+  ctx.strokeStyle = 'rgba(255,217,138,0.3)'; ctx.beginPath(); ctx.moveTo(38, 252); ctx.lineTo(260, 252); ctx.stroke();
+  text('DUEL LOG', 149, 272, 11.5, '#cfc8ee', 'center', 700, 'Verdana, sans-serif');
+  logLines.slice(0, 6).forEach((line, i) => {
+    ctx.globalAlpha = 1 - i * 0.11;
+    wrap(line, 149, 294 + i * 31, 232, 14, 12.5, i === 0 ? '#fff3d6' : '#b9b0dd');
+  });
+  ctx.globalAlpha = 1;
+
+  /* --- right panel: you, end turn, help --- */
+  panel(1000, 150, 262, 338);
+  drawPortrait(1062, 212, 42, true, P.hp, t);
+  text('YOU', 1120, 192, 25, '#eaffea', 'left');
+  text('THE SIGILBEARER', 1121, 218, 12, '#5ee08a', 'left', 700, 'Verdana, sans-serif');
+  rr(1024, 262, 214, 15, 7); ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fill();
+  const pw = Math.max(0, P.hp) / P.maxHp * 210;
+  if (pw > 0) { const g = ctx.createLinearGradient(1026, 0, 1236, 0); g.addColorStop(0, '#5ee08a'); g.addColorStop(1, '#3cc8ff'); rr(1026, 264, pw, 11, 5); ctx.fillStyle = g; ctx.fill(); }
+  text(Math.max(0, P.hp) + ' / ' + P.maxHp + ' LIFE', 1131, 294, 14, '#d9ffe2', 'center', 700, 'Verdana, sans-serif');
+  text('ENERGY', 1024, 322, 11.5, '#bfe9ff', 'left', 700, 'Verdana, sans-serif');
+  drawEnergy(P, 1040, 346, false);
+  text('Deck ' + P.deck.length + ' · discard ' + P.discard + ' · hand ' + P.hand.length, 1131, 380, 13, '#cfc8ee', 'center', 600, 'Verdana, sans-serif');
+  text('Damage dealt ' + stats.dealt + ' · creatures slain ' + stats.slain, 1131, 402, 12, '#9d94c9', 'center', 600, 'Verdana, sans-serif');
+  // End turn button
+  const canEnd = screen === 'play' && turn === 'player' && !busy && !over;
+  const hovBtn = hover && hover.kind === 'end';
+  rr(END_BTN.x, END_BTN.y, END_BTN.w, END_BTN.h, 14);
+  const bg = ctx.createLinearGradient(0, END_BTN.y, 0, END_BTN.y + END_BTN.h);
+  if (canEnd) { bg.addColorStop(0, hovBtn ? '#ffe9a8' : '#ffd98a'); bg.addColorStop(1, '#c98a2e'); }
+  else { bg.addColorStop(0, '#4a4270'); bg.addColorStop(1, '#2c2650'); }
+  ctx.fillStyle = bg; ctx.fill();
+  ctx.strokeStyle = canEnd ? '#fff3d6' : 'rgba(255,255,255,0.25)'; ctx.lineWidth = 2; ctx.stroke();
+  text(canEnd ? 'END TURN  ⏎' : turn === 'enemy' ? 'WARDEN IS THINKING…' : 'END TURN', END_BTN.x + END_BTN.w / 2, END_BTN.y + END_BTN.h / 2 + 1, canEnd ? 21 : 16, canEnd ? '#3a2405' : '#b9b0dd', 'center', 800, 'Verdana, sans-serif');
+
+  /* --- your hand --- */
+  const n = P.hand.length;
+  text('YOUR HAND — click a glowing card to play it · keys 1–' + Math.min(7, n), 640, 500, 13, '#cfc8ee', 'center', 700, 'Verdana, sans-serif');
+  for (let i = 0; i < n; i++) {
+    const card = P.hand[i];
+    const pos = handPos(i, n);
+    const playable = turn === 'player' && !busy && !over && card.cost <= P.energy && (card.kind !== 'creature' || P.board.length < BOARD_MAX);
+    const isHover = hover && hover.kind === 'hand' && hover.i === i;
+    drawHandCard(card, pos.x, pos.y, {
+      lift: isHover ? 26 : selHand === i ? 16 : 0,
+      selected: selHand === i, playable, dim: turn === 'player' && !playable,
+      keyHint: String(i + 1),
+    });
+  }
+  if (n === 0) text('Your hand is empty — end the turn to draw.', 640, 600, 17, '#9d94c9');
+  text(muted ? 'M: sound off' : 'M: sound on', 1246, 700, 12, '#8d84b8', 'right', 600, 'Verdana, sans-serif');
+  text('Space: end turn · Esc: cancel · R: restart', 34, 700, 12, '#8d84b8', 'left', 600, 'Verdana, sans-serif');
+}
+
+const START_BTN = { x: 490, y: 556, w: 300, h: 62 };
+function drawTitle(t) {
+  drawBackground(t, false);
+  // fanned showcase cards
+  const show = ['phoenix', 'leviathan', 'djinn', 'titan', 'revenant'];
+  show.forEach((id, i) => {
+    ctx.save();
+    ctx.translate(640 + (i - 2) * 128, 428 + Math.abs(i - 2) * 16 + Math.sin(t * 1.4 + i) * 4);
+    ctx.rotate((i - 2) * 0.10);
+    drawHandCard(byId[id], 0, 0, { scale: 0.86, playable: true });
+    ctx.restore();
+  });
+  ctx.save();
+  ctx.shadowColor = '#ff7a3c'; ctx.shadowBlur = 34;
+  text('AETHERFALL', 640, 108, 88, '#fff3d6');
+  ctx.restore();
+  text('—  DUEL OF THE FIVE SIGILS  —', 640, 168, 24, '#ffd98a', 'center', 700, 'Verdana, sans-serif');
+  wrap('Seraphine, Warden of Embers, holds the last gate of the falling sky. ' +
+       'Summon creatures of Ember, Tide, Grove, Storm and Void, bend the sigil wheel for +2 damage, ' +
+       'and bring her 32 life to zero — before her deck does the same to you.',
+       640, 206, 860, 25, 18.5, '#e6e0ff');
+  SIGIL_KEYS.forEach((k, i) => {
+    const x = 640 + (i - 2) * 150;
+    text(SIGILS[k].glyph, x, 284, 34, SIGILS[k].color);
+    text(SIGILS[k].name.toUpperCase(), x, 312, 12, SIGILS[k].glow, 'center', 700, 'Verdana, sans-serif');
+  });
+  const hov = hover && hover.kind === 'start';
+  rr(START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, 16);
+  const g = ctx.createLinearGradient(0, START_BTN.y, 0, START_BTN.y + START_BTN.h);
+  g.addColorStop(0, hov ? '#ffe9a8' : '#ffd98a'); g.addColorStop(1, '#c98a2e');
+  ctx.fillStyle = g; ctx.shadowColor = '#ffd98a'; ctx.shadowBlur = hov ? 30 : 16; ctx.fill(); ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#fff3d6'; ctx.lineWidth = 2; ctx.stroke();
+  text('⚔  BEGIN THE DUEL', 640, START_BTN.y + START_BTN.h / 2 + 1, 24, '#3a2405', 'center', 800, 'Verdana, sans-serif');
+  text('Mouse or keys 1–7 play cards · click a ready creature, then its target · Space ends turn · M mute', 640, 652, 14.5, '#b9b0dd', 'center', 600, 'Verdana, sans-serif');
+  text('Guard must be attacked first · Rush strikes at once · energy grows each round', 640, 678, 14.5, '#8d84b8', 'center', 600, 'Verdana, sans-serif');
+}
+function drawEnd(t) {
+  drawTable(t);
+  ctx.fillStyle = screen === 'win' ? 'rgba(20,14,4,0.62)' : 'rgba(10,2,14,0.68)';
+  ctx.fillRect(0, 0, W, H);
+  panel(390, 156, 500, 408);
+  const win = screen === 'win';
+  ctx.save(); ctx.shadowColor = win ? '#ffd98a' : '#ff5e8a'; ctx.shadowBlur = 30;
+  text(win ? '✦ VICTORY ✦' : '☾ DEFEAT ☾', 640, 222, 58, win ? '#ffe9a8' : '#ffb3c9');
+  ctx.restore();
+  wrap(win ? 'Seraphine bows her ember crown. The gate of the falling sky opens, and the five sigils sing your name.'
+           : 'The obsidian table goes dark. Seraphine gathers the cards, patient as winter. Shuffle, and duel again.',
+       640, 272, 430, 24, 17.5, '#e6e0ff');
+  const secs = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
+  const rows = [
+    ['Rounds fought', round], ['Damage dealt', stats.dealt], ['Damage taken', stats.taken],
+    ['Cards played', stats.played], ['Creatures slain', stats.slain],
+    ['Your life', Math.max(0, P.hp) + ' / ' + P.maxHp], ['Warden life', Math.max(0, E.hp) + ' / ' + E.maxHp],
+    ['Duel length', Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0')],
+  ];
+  rows.forEach((r, i) => {
+    const x = 640 + (i % 2 ? 118 : -118), y = 326 + Math.floor(i / 2) * 38;
+    text(r[0], x, y, 13, '#9d94c9', 'center', 700, 'Verdana, sans-serif');
+    text(String(r[1]), x, y + 18, 19, '#fff3d6', 'center', 800, 'Verdana, sans-serif');
+  });
+  const hov = hover && hover.kind === 'start';
+  rr(START_BTN.x, 486, START_BTN.w, 56, 15);
+  const g = ctx.createLinearGradient(0, 486, 0, 542);
+  g.addColorStop(0, hov ? '#ffe9a8' : '#ffd98a'); g.addColorStop(1, '#c98a2e');
+  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = '#fff3d6'; ctx.lineWidth = 2; ctx.stroke();
+  text(win ? 'DUEL AGAIN  (R)' : 'TRY AGAIN  (R)', 640, 515, 22, '#3a2405', 'center', 800, 'Verdana, sans-serif');
+}
+function drawFx(dt) {
+  for (const p of particles) {
+    p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; p.vx *= 0.985;
+    ctx.globalAlpha = Math.max(0, 1 - p.life / p.max);
+    ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.29); ctx.fill();
+  }
+  particles = particles.filter(p => p.life < p.max);
+  ctx.globalAlpha = 1;
+  for (const f of floaters) {
+    f.t += dt;
+    ctx.globalAlpha = Math.max(0, 1 - f.t / 1.25);
+    ctx.save(); ctx.shadowColor = '#000'; ctx.shadowBlur = 8;
+    text(f.text, f.x, f.y - f.t * 56, f.big ? 40 : 28, f.color, 'center', 800, 'Verdana, sans-serif');
+    ctx.restore();
+  }
+  floaters = floaters.filter(f => f.t < 1.25);
+  ctx.globalAlpha = 1;
+  if (banner) {
+    banner.t += dt;
+    const a = banner.t < 0.18 ? banner.t / 0.18 : banner.t > 1.25 ? Math.max(0, 1 - (banner.t - 1.25) / 0.4) : 1;
+    ctx.globalAlpha = a;
+    rr(440, 296, 400, 92, 18); ctx.fillStyle = 'rgba(10,7,30,0.88)'; ctx.fill();
+    ctx.strokeStyle = banner.color; ctx.lineWidth = 2; ctx.stroke();
+    text(banner.text, 640, 330, 34, banner.color);
+    if (banner.sub) text(banner.sub, 640, 362, 15, '#e6e0ff', 'center', 600, 'Verdana, sans-serif');
+    ctx.globalAlpha = 1;
+    if (banner.t > 1.7) banner = null;
+  }
+}
+
+/* ---------------- input --------------------------------------------------- */
+function toGame(ev) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (ev.clientX - r.left - viewOX) / viewScale, y: (ev.clientY - r.top - viewOY) / viewScale };
+}
+function hitTest(x, y) {
+  if (screen === 'title') return (x >= START_BTN.x && x <= START_BTN.x + START_BTN.w && y >= START_BTN.y && y <= START_BTN.y + START_BTN.h) ? { kind: 'start' } : null;
+  if (screen === 'win' || screen === 'loss') return (x >= START_BTN.x && x <= START_BTN.x + START_BTN.w && y >= 486 && y <= 542) ? { kind: 'start' } : null;
+  if (x >= END_BTN.x && x <= END_BTN.x + END_BTN.w && y >= END_BTN.y && y <= END_BTN.y + END_BTN.h) return { kind: 'end' };
+  // hand first (topmost), right-to-left so overlaps pick the front card
+  for (let i = P.hand.length - 1; i >= 0; i--) {
+    const p = handPos(i, P.hand.length);
+    if (Math.abs(x - p.x) <= 73 && y >= p.y - 101 - 26 && y <= p.y + 101) return { kind: 'hand', i };
+  }
+  for (let i = 0; i < P.board.length; i++) { const p = boardPos(P, i); if (Math.abs(x - p.x) <= 64 && Math.abs(y - p.y) <= 71) return { kind: 'own', i }; }
+  for (let i = 0; i < E.board.length; i++) { const p = boardPos(E, i); if (Math.abs(x - p.x) <= 64 && Math.abs(y - p.y) <= 71) return { kind: 'foe', i }; }
+  if (Math.hypot(x - 372, y - 76) <= 56) return { kind: 'hero' };
+  return null;
+}
+canvas.addEventListener('pointermove', ev => { const p = toGame(ev); hover = hitTest(p.x, p.y); });
+canvas.addEventListener('pointerdown', ev => {
+  ensureAudio();
+  const p = toGame(ev);
+  const hit = hitTest(p.x, p.y);
+  if (screen === 'title' || screen === 'win' || screen === 'loss') {
+    if (hit && hit.kind === 'start') startGame();
+    return;
+  }
+  if (!hit || busy || turn !== 'player' || over) { if (!hit) { selHand = -1; selBoard = -1; } return; }
+  if (hit.kind === 'end') { endPlayerTurn(); return; }
+  if (hit.kind === 'hand') {
+    const card = P.hand[hit.i];
+    if (card.cost > P.energy) { sfx('error'); log('Not enough energy for ' + card.name + ' (needs ' + card.cost + ').'); return; }
+    if (card.kind === 'creature' && P.board.length >= BOARD_MAX) { sfx('error'); log('Your board is full (3 creatures).'); return; }
+    selBoard = -1;
+    if (playCard(P, hit.i)) { selHand = -1; }
+    return;
+  }
+  if (hit.kind === 'own') {
+    const c = P.board[hit.i];
+    if (!c.ready) { sfx('error'); log(c.name + (c.justPlayed ? ' is still arriving — Rush creatures strike at once.' : ' has already struck this turn.')); return; }
+    selBoard = selBoard === hit.i ? -1 : hit.i; selHand = -1; sfx('select');
+    if (selBoard >= 0) log(c.name + ' readied — click Seraphine or an enemy creature.');
+    return;
+  }
+  if ((hit.kind === 'foe' || hit.kind === 'hero') && selBoard >= 0) {
+    const attacker = P.board[selBoard];
+    const targets = legalTargets(E);
+    const wanted = hit.kind === 'hero' ? targets.find(t => t.hero) : targets.find(t => t.creature === E.board[hit.i]);
+    if (!wanted) { sfx('error'); log('A Guard stands in the way — answer it first!'); return; }
+    selBoard = -1;
+    attack(P, attacker, wanted);
+  }
+});
+addEventListener('keydown', ev => {
+  ensureAudio();
+  const k = ev.key.toLowerCase();
+  if (k === 'm') { muted = !muted; if (muted && audio) audio.close(), audio = null; log(muted ? 'Sound off.' : 'Sound on.'); return; }
+  if (screen === 'title') { if (k === 'enter' || k === ' ') { ev.preventDefault(); startGame(); } return; }
+  if (screen === 'win' || screen === 'loss') { if (k === 'r' || k === 'enter') startGame(); return; }
+  if (k === 'r') { startGame(); return; }
+  if (busy || turn !== 'player' || over) return;
+  if (k === ' ' || k === 'enter' && selBoard < 0) { ev.preventDefault(); endPlayerTurn(); return; }
+  if (k === 'escape') { selHand = -1; selBoard = -1; return; }
+  const num = parseInt(k, 10);
+  if (num >= 1 && num <= P.hand.length) {
+    const card = P.hand[num - 1];
+    if (card.cost > P.energy) { sfx('error'); log('Not enough energy for ' + card.name + '.'); return; }
+    if (card.kind === 'creature' && P.board.length >= BOARD_MAX) { sfx('error'); log('Your board is full.'); return; }
+    playCard(P, num - 1); return;
+  }
+  if (k === 'tab' || k === 'arrowleft' || k === 'arrowright') {
+    ev.preventDefault();
+    const ready = P.board.map((c, i) => c.ready ? i : -1).filter(i => i >= 0);
+    if (!ready.length) { log('No creature is ready to strike.'); return; }
+    const dir = k === 'arrowleft' ? -1 : 1;
+    let idx = ready.indexOf(selBoard);
+    idx = idx < 0 ? 0 : (idx + dir + ready.length) % ready.length;
+    selBoard = ready[idx]; sfx('select');
+    log(P.board[selBoard].name + ' readied — press A to strike Seraphine, or click a target.');
+    return;
+  }
+  if (k === 'a' && selBoard >= 0) {
+    const targets = legalTargets(E);
+    const hero = targets.find(t => t.hero);
+    if (!hero) { sfx('error'); log('A Guard blocks the way!'); return; }
+    const attacker = P.board[selBoard]; selBoard = -1;
+    attack(P, attacker, hero);
+  }
+});
+
+/* ---------------- screenshot scenes (?shot=title|play|win|loss) ---------- */
+/* Each scene stages a real mid-duel position through the same state the game
+   itself uses, so the frame is exactly what a player would see. */
+function stageShot(name) {
+  rngState = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+  P = newSide(true); E = newSide(false);
+  round = 5; turn = 'player'; busy = false; over = false;
+  selHand = -1; selBoard = -1; logLines = []; floaters = []; particles = []; banner = null;
+  stats = { dealt: 13, taken: 8, played: 6, slain: 3 };
+  startedAt = performance.now() - 214000;
+  const put = (side, id, ready, hp) => {
+    const c = { ...byId[id], uid: 1, maxHp: byId[id].hp, ready: !!ready, justPlayed: false };
+    if (hp) c.hp = hp;
+    side.board.push(c); return c;
+  };
+  const handOf = (side, ids) => { side.hand = ids.map(id => ({ ...byId[id], uid: 2 })); };
+  P.hp = 22; E.hp = 17;
+  P.maxEnergy = 5; P.energy = 3; E.maxEnergy = 5; E.energy = 0;
+  P.deck = P.deck.slice(0, 13); E.deck = E.deck.slice(0, 12);
+  P.discard = 4; E.discard = 5;
+  put(E, 'golem', false, 4); put(E, 'djinn', false); put(E, 'sprite', false, 2);
+  put(P, 'stag', true); put(P, 'serpent', true, 2); put(P, 'imp', false);
+  handOf(P, ['phoenix', 'bolt', 'blessing', 'kite', 'draw']);
+  handOf(E, ['titan', 'mend', 'surge', 'cub']);
+  logLines = [
+    'Thorn Stag readied — click Seraphine or an enemy creature.',
+    'Ember overcomes Grove (+2)!',
+    'Seraphine plays Tempest Djinn (5/4, Rush).',
+    'Mist Serpent attacks Cinder Golem.',
+    'You restore 6 life.',
+    'Round 5. Your move, Sigilbearer.',
+  ];
+  if (name === 'title') { screen = 'title'; return; }
+  screen = 'play';
+  if (name === 'play') {
+    selBoard = 0;
+    floater(640, 180, '-4', '#ffd166', true);
+    burst(640, 232, '#ff7a3c', 26, 220);
+    burst(468, 372, '#5ee08a', 16, 150);
+    for (const p of particles) { p.life = p.max * 0.35; p.x += p.vx * 0.18; p.y += p.vy * 0.18; }
+    for (const f of floaters) f.t = 0.3;
+  } else if (name === 'win') {
+    E.hp = 0; P.hp = 14; stats.dealt = 30; round = 8;
+    E.board = [E.board[0]]; selBoard = -1;
+    screen = 'win'; over = true;
+    burst(640, 300, '#ffd98a', 60, 320);
+    for (const p of particles) { p.life = p.max * 0.3; p.x += p.vx * 0.16; p.y += p.vy * 0.16; }
+  } else if (name === 'loss') {
+    P.hp = 0; E.hp = 9; stats.taken = 30; round = 9;
+    P.board = []; selBoard = -1;
+    screen = 'loss'; over = true;
+  }
+}
+
+/* ---------------- main loop ----------------------------------------------- */
+let lastTs = 0;
+function frame(ts) {
+  const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+  lastTs = ts;
+  const t = ts / 1000;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#07060f'; ctx.fillRect(0, 0, innerWidth, innerHeight);
+  ctx.translate(viewOX, viewOY); ctx.scale(viewScale, viewScale);
+  if (shake > 0.2) { ctx.translate((rng() - 0.5) * shake, (rng() - 0.5) * shake); shake *= Math.pow(0.001, dt); }
+  else shake = 0;
+  if (screen === 'title') drawTitle(t);
+  else if (screen === 'play') drawTable(t);
+  else drawEnd(t);
+  drawFx(dt);
+  requestAnimationFrame(frame);
+}
+const shot = params.get('shot');
+if (shot) stageShot(shot);
+else { P = newSide(true); E = newSide(false); screen = 'title'; }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
